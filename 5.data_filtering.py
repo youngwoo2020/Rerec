@@ -20,6 +20,13 @@ k_core = 3
 k_reps = 5
 dataset_name = 'beauty'
 
+# Leakage fix: 4.MMR.py now drops each user's val/test reviews, so some items
+# may end up with no representative sentence. Dropping those items would
+# change the user sequences (and therefore which interaction is the test one).
+# With KEEP_NO_REP=True the sequences stay identical to 3.data_preprocess.py
+# and such items fall back to metadata-only text.
+KEEP_NO_REP = True
+
 def parse(path): # for Amazon
     return pd.read_parquet(path)
 
@@ -142,6 +149,63 @@ def Amazon_meta(dataset_name):
     return datas
 
 
+
+
+def _clean_text(x, max_chars=1000):
+    if x is None or (isinstance(x, float) and pd.isna(x)):
+        return ""
+    if isinstance(x, np.ndarray):
+        x = x.tolist()
+    if isinstance(x, (list, tuple)):
+        parts = []
+        for v in x:
+            if isinstance(v, (list, tuple, np.ndarray)):
+                v = " > ".join(map(str, list(v)))
+            v = str(v).strip()
+            if v:
+                parts.append(v)
+        x = "; ".join(parts)
+    x = re.sub(r"\s+", " ", str(x)).strip()
+    return x[:max_chars]
+
+
+def build_item2meta(dataset_name, asin2parent, id2item):
+    """{item_id(str): {title, brand, price, categories, description}} from meta parquet."""
+    meta_path = os.path.join("handled", f"meta_{dataset_name}.parquet")
+    df = pd.read_parquet(meta_path, engine="pyarrow")
+    df = df.dropna(subset=["parent_asin"]).drop_duplicates(subset=["parent_asin"], keep="last")
+    df = df.set_index("parent_asin")
+
+    def brand_of(row):
+        details = row.get("details")
+        if isinstance(details, str):
+            try:
+                details = json.loads(details)
+            except Exception:
+                details = None
+        if isinstance(details, dict):
+            b = details.get("Brand") or details.get("brand")
+            if isinstance(b, str) and b.strip():
+                return b.strip()
+        store = row.get("store")
+        return store.strip() if isinstance(store, str) else ""
+
+    out = {}
+    for iid, asin in id2item.items():
+        parent = asin2parent.get(asin)
+        if parent is None or parent not in df.index:
+            out[str(iid)] = {}
+            continue
+        row = df.loc[parent]
+        price = row.get("price")
+        out[str(iid)] = {
+            "title": _clean_text(row.get("title"), 300),
+            "brand": brand_of(row),
+            "price": "" if price is None or (isinstance(price, float) and pd.isna(price)) else str(price),
+            "categories": _clean_text(row.get("categories"), 300),
+            "description": _clean_text(row.get("description"), 1000),
+        }
+    return out
 
 
 def add_comma(num):
@@ -550,7 +614,7 @@ def main(data_name, data_type='Amazon', user_core=k_core, item_core=k_core, rep_
 
     
     removed_cnt = 0
-    for user in list(user_items.keys()):
+    for user in (list(user_items.keys()) if not KEEP_NO_REP else []):
         items   = user_items[user]
         ratings = user_ratings[user]
         titles  = user_titles[user]
@@ -579,7 +643,8 @@ def main(data_name, data_type='Amazon', user_core=k_core, item_core=k_core, rep_
     )
 
     
-    asin2parent = {a: p for a, p in asin2parent.items() if a in allowed_asins}
+    if not KEEP_NO_REP:
+        asin2parent = {a: p for a, p in asin2parent.items() if a in allowed_asins}
 
     rows = []
     for user in user_items.keys():
@@ -678,6 +743,14 @@ def main(data_name, data_type='Amazon', user_core=k_core, item_core=k_core, rep_
     with open(os.path.join(handled_path, f'{recent_month}kcore{k_core}_kreps{k_reps}_'+'items2rep_sentences.json'), 'w', encoding='utf-8') as out:
         json.dump(items2rep, out, ensure_ascii=False)
     print(f"Saved items2rep_sentences: {os.path.join(handled_path, recent_month+'items2rep_sentences.json')}")
+
+    # Real metadata text per item (title / brand / price / categories /
+    # description). The old notebook filled the prompt with attribute IDs
+    # from item2attributes.json, i.e. numbers instead of text.
+    item2meta = build_item2meta(data_name, asin2parent, id2item)
+    with open(os.path.join(handled_path, f'{recent_month}kcore{k_core}_kreps{k_reps}_'+'item2meta.json'), 'w', encoding='utf-8') as out:
+        json.dump(item2meta, out, ensure_ascii=False)
+    print(f"Saved item2meta: {len(item2meta)} items")
 
 
 

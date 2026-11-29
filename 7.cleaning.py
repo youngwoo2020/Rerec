@@ -18,6 +18,7 @@ file_map = {
     "inter_seq.txt": "inter_seq.txt",
     "id_map.json": "id_map.json",
     "items2rep_sentences.json": "items2rep_sentences.json",
+    "item2meta.json": "item2meta.json",
     "item2attributes.json": "item2attributes.json",
     "inter.txt": "inter.txt",
     "user_items.json": "user_items.json",
