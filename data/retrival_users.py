@@ -6,7 +6,7 @@ from collections import defaultdict
 import faiss
 
 # ===== 설정 =====
-dataset = "beauty"
+dataset = os.environ.get("DATASET", "beauty")
 base = f"./{dataset}/handled"
 recent_month = ""
 topk = 100

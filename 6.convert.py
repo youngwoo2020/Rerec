@@ -6,9 +6,9 @@ import pandas as pd
 from tqdm import tqdm
 
 
-recent_month = ''
+recent_month = f"recent{os.environ['MONTHS']}_" if os.environ.get('MONTHS') else ''
 k_core = 3
-k_reps = 5  
+k_reps = int(os.environ.get('K_REPS', 5))
 
 data = {}
 

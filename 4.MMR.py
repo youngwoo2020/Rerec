@@ -10,15 +10,16 @@ from datetime import timedelta
 import pysbd
 from sentence_transformers import SentenceTransformer
 
-month = ''
+import os
+recent_month = f"recent{os.environ['MONTHS']}_" if os.environ.get('MONTHS') else ''
 k_core = 3
-k_reps = 5
-dataset = 'beauty'
+k_reps = int(os.environ.get('K_REPS', 5))
+dataset = os.environ.get('DATASET', 'beauty')
 
 # ==== Config ====
 
-IN_PATH  = f"data/handled/kcore{k_core}_{dataset}_af.parquet"
-OUT_PATH = f"data/handled/recent{month}_kcore{k_core}_kreps{k_reps}_{dataset}_af.parquet"
+IN_PATH  = f"data/handled/{recent_month}kcore{k_core}_{dataset}_af.parquet"
+OUT_PATH = f"data/handled/{recent_month}kcore{k_core}_kreps{k_reps}_{dataset}_af.parquet"
 K_REPS   = k_reps
 MIN_TOK  = 4
 MAX_TOK  = 100
@@ -32,7 +33,7 @@ TAU_DAYS = 180     # recency decay constant (days)
 # Their reviews must NOT be used to build item text, otherwise the test
 # review leaks into the item representation.
 EXCLUDE_LAST_N = 2        # 0 = old (leaky) behaviour
-SELECT_MODE    = "mmr"    # "mmr" | "random" | "all"  (ablation)
+SELECT_MODE    = os.environ.get("SELECT_MODE", "mmr")    # "mmr" | "random" | "all"  (ablation)
 RANDOM_SEED    = 42
 
 # ==== Sentence Split / Clean ====

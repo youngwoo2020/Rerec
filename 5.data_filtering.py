@@ -15,10 +15,10 @@ from typing import Dict, List, Tuple, Union
 true=True
 false=False
 
-recent_month = ''
+recent_month = f"recent{os.environ['MONTHS']}_" if os.environ.get('MONTHS') else ''
 k_core = 3
-k_reps = 5
-dataset_name = 'beauty'
+k_reps = int(os.environ.get('K_REPS', 5))
+dataset_name = os.environ.get('DATASET', 'beauty')
 
 # Leakage fix: 4.MMR.py now drops each user's val/test reviews, so some items
 # may end up with no representative sentence. Dropping those items would
@@ -681,7 +681,7 @@ def main(data_name, data_type='Amazon', user_core=k_core, item_core=k_core, rep_
     print(f"Saved filtered reviews: {out_parquet} (rows={len(filtered_df)})")
 
     
-    user_file =  'handled/'+recent_month+'user_items.json'
+    user_file =  'handled/'+f'{recent_month}kcore{k_core}_kreps{k_reps}_'+'user_items.json'
     with open(user_file, "w") as f:
         json.dump(user_items, f)
 
@@ -758,4 +758,4 @@ if __name__ == "__main__":
 
   # rep_path에 asin, rep_sentences 컬럼이 있는 파일 경로 전달
   main(dataset_name, data_type="Amazon", user_core=k_core, item_core=k_core,
-      rep_path=f"handled/recent_kcore{k_core}_kreps{k_reps}_{dataset_name}_af.parquet")
+      rep_path=f"handled/{recent_month}kcore{k_core}_kreps{k_reps}_{dataset_name}_af.parquet")
