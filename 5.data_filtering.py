@@ -548,8 +548,12 @@ import ast
 
 def _to_list_safe(x):
 
+    # pandas/pyarrow reads a parquet list column as a numpy array; without this
+    # it fell through to [str(x)], i.e. one numpy-repr blob instead of sentences.
+    if isinstance(x, (np.ndarray, tuple)):
+        x = x.tolist() if isinstance(x, np.ndarray) else list(x)
     if isinstance(x, list):
-        return x
+        return [str(s) for s in x]
     if isinstance(x, str):
         x = x.strip()
         if not x:
