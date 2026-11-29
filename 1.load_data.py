@@ -2,7 +2,6 @@ import pandas as pd
 import numpy as np
 import re
 import duckdb, os
-import os
 # ---- shared settings (set once in Colab: %env DATASET=beauty / %env MONTHS=12) ----
 DATASET = os.environ.get("DATASET", "beauty")                 # beauty | toys | movies
 MONTHS  = os.environ.get("MONTHS", "")                        # "" = full period, "12" = 1Y, "24" = 2Y
@@ -17,9 +16,23 @@ REVIEWS_PATH  = f"data/raw/{CATEGORY}.jsonl.gz"       # raw reviews
 
 OUT_PARQUET   = f"data/handled/{DATASET}.parquet"
 
+# Colab: DuckDB spills temp files next to the cwd, which fails on a Google
+# Drive mount. Spill to local disk instead.
+TMP_DIR = os.environ.get("DUCKDB_TMP", "/tmp/duckdb_tmp")
+os.makedirs(TMP_DIR, exist_ok=True)
 
-con = duckdb.connect()
-con.execute("INSTALL httpfs; LOAD httpfs; PRAGMA threads=8;")
+# ONLY_META=1 skips the review join (e.g. when data/handled/{DATASET}.parquet
+# already exists) and builds only the metadata parquet.
+ONLY_META = os.environ.get("ONLY_META", "0") == "1"
+
+
+def connect():
+    c = duckdb.connect()
+    c.execute(f"PRAGMA threads=8; SET temp_directory='{TMP_DIR}'; SET preserve_insertion_order=false;")
+    return c
+
+
+con = connect()
 
 # 1) pure (CSV) 읽기
 con.execute(f"""
@@ -59,7 +72,7 @@ FROM reviews_src;
 """)
 
 # 4) 조인 (키 4개: user_id, parent_asin, rating, ts)
-con.execute("""
+if not ONLY_META: con.execute("""
 CREATE OR REPLACE TABLE joined AS
 SELECT r.*
 FROM reviews_norm r
@@ -68,12 +81,11 @@ USING (user_id, parent_asin, rating, ts);
 """)
 
 # 5) 저장
-con.execute(f"COPY joined TO '{OUT_PARQUET}' (FORMAT PARQUET);")
-print("Saved:", OUT_PARQUET)
-
-# (선택) 행수/샘플 확인
-rows = con.execute("SELECT COUNT(*) FROM joined;").fetchone()[0]
-print(f"rows = {rows:,}")
+if not ONLY_META:
+    con.execute(f"COPY joined TO '{OUT_PARQUET}' (FORMAT PARQUET);")
+    print("Saved:", OUT_PARQUET)
+    rows = con.execute("SELECT COUNT(*) FROM joined;").fetchone()[0]
+    print(f"rows = {rows:,}")
 
 
 PURE_IDS_PATH = f"data/raw/{CATEGORY}.csv.gz"            # CSV: pure ids
@@ -82,8 +94,7 @@ REVIEWS_PATH  = f"data/raw/meta_{CATEGORY}.jsonl.gz"     # JSONL: item metadata
 OUT_PARQUET   = f"data/handled/meta_{DATASET}.parquet"
 
 
-con = duckdb.connect()
-con.execute("INSTALL httpfs; LOAD httpfs; PRAGMA threads=8;")
+con = connect()
 
 # 1) pure (CSV) 읽기
 con.execute(f"""
@@ -102,8 +113,7 @@ con.execute("""
 CREATE OR REPLACE TABLE joined AS
 SELECT r.*
 FROM reviews_src r
-JOIN pure_src p
-USING (parent_asin);
+WHERE r.parent_asin IN (SELECT DISTINCT CAST(parent_asin AS VARCHAR) FROM pure_src);
 """)
 
 # 5) 저장
