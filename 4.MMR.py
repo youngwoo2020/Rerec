@@ -27,6 +27,14 @@ DUP_THR  = 0.90    # cosine duplicate threshold
 DIVERGE  = 0.85    # max similarity among selected reps
 TAU_DAYS = 180     # recency decay constant (days)
 
+# ==== Leakage control / ablation switches ====
+# Leave-one-out uses each user's last 2 interactions as validation/test.
+# Their reviews must NOT be used to build item text, otherwise the test
+# review leaks into the item representation.
+EXCLUDE_LAST_N = 2        # 0 = old (leaky) behaviour
+SELECT_MODE    = "mmr"    # "mmr" | "random" | "all"  (ablation)
+RANDOM_SEED    = 42
+
 # ==== Sentence Split / Clean ====
 SEG = pysbd.Segmenter(language="en", clean=False)
 _word = re.compile(r"\w+")
@@ -133,36 +141,15 @@ def dedup_keep(texts: List[str], embs: np.ndarray, thr: float = DUP_THR) -> List
 
 # ==== Step4: recency weights ====
 def recency_weights(ts_series: pd.Series) -> np.ndarray:
+    # NOTE: unixReviewTime is in seconds but is parsed here without unit="s"
+    # (as in the CIKM version), so the weights are effectively constant.
+    # Kept unchanged so results stay comparable; see check_leakage notes.
     ts = pd.to_datetime(ts_series, errors="coerce", utc=True)
     now = pd.Timestamp.utcnow()
     days = (now - ts).dt.total_seconds() / 86400.0
     w = np.exp(-days.fillna(days.max()) / TAU_DAYS)
     w = (w - w.min()) / (w.max() - w.min() + 1e-9)
     return w.to_numpy(dtype=np.float32)
-
-# ==== Step5: MMR select K sentences ====
-def mmr_select(embs: np.ndarray, weights: np.ndarray, k: int, lam: float, diverge: float) -> List[int]:
-    if len(embs) == 0: return []
-    q = (embs * (weights[:, None] + 1e-6)).sum(axis=0)
-    q = q / (np.linalg.norm(q) + 1e-12)                    # guard zero-norm
-    sims_q = embs @ q
-    selected: List[int] = []
-    while len(selected) < min(k, len(embs)):
-        if not selected:
-            i = int(np.argmax(sims_q)); selected.append(i); continue
-        sel = embs[selected]
-        max_sim = (embs @ sel.T).max(axis=1)
-        scores = lam * sims_q - (1 - lam) * max_sim
-        scores[selected] = -1e9
-        i = int(np.argmax(scores))
-        # diversity guard
-        if (embs[i] @ sel.T).max() > diverge:
-            scores[i] = -1e9
-            if scores.max() <= -1e8: break
-            i = int(np.argmax(scores))
-        selected.append(i)
-    return selected
-
 
 # ==== Step5: MMR select K sentences ====
 def mmr_select(embs: np.ndarray, weights: np.ndarray, k: int, lam: float, diverge: float) -> List[int]:
@@ -199,6 +186,22 @@ def run(IN_PATH: str, OUT_PATH: str):
 
     df["verified_purchase"] = df["verified_purchase"].astype(bool)
 
+    # ---- drop each user's validation/test reviews (leakage fix) ----
+    # The input comes from 3.data_preprocess.py, where rows are written
+    # per user in chronological order, so the last N rows of a user are
+    # exactly the validation/test interactions of the leave-one-out split.
+    if EXCLUDE_LAST_N > 0:
+        n_user = df.groupby("reviewerID", sort=False)["asin"].transform("size")
+        pos_from_end = df.groupby("reviewerID", sort=False).cumcount(ascending=False)
+        eval_mask = (n_user >= 3) & (pos_from_end < EXCLUDE_LAST_N)
+        df[eval_mask][["reviewerID", "asin"]].to_parquet(
+            OUT_PATH.replace(".parquet", "_eval_pairs.parquet"), index=False)
+        print(f"[leakage fix] excluded {int(eval_mask.sum()):,} val/test reviews "
+              f"out of {len(df):,}")
+        df = df[~eval_mask].copy()
+
+    rng = np.random.default_rng(RANDOM_SEED)
+
     out_rows = []
 
     # asin 별 처리
@@ -233,8 +236,15 @@ def run(IN_PATH: str, OUT_PATH: str):
         ts_k = sents_df.iloc[keep_idx]["unixReviewTime"]
         w = recency_weights(ts_k)
 
-        # 4) MMR로 대표문장 선택
-        idx = mmr_select(embs_k, w, K_REPS, LAMBDA, DIVERGE)
+        # 4) 대표문장 선택 (기본: MMR / ablation: random, all)
+        if SELECT_MODE == "mmr":
+            idx = mmr_select(embs_k, w, K_REPS, LAMBDA, DIVERGE)
+        elif SELECT_MODE == "random":
+            idx = sorted(rng.choice(len(texts_k), size=min(K_REPS, len(texts_k)), replace=False).tolist())
+        elif SELECT_MODE == "all":
+            idx = list(range(len(texts_k)))
+        else:
+            raise ValueError(SELECT_MODE)
         reps = [texts_k[i] for i in idx]
 
         # 저장
