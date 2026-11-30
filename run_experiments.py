@@ -24,7 +24,7 @@ RES = f"results/{DATASET}"
 # settings from experiments/beauty.bash
 ARGS = ["--dataset", DATASET, "--model_name", MODEL, "--hidden_size", "64",
         "--train_batch_size", "512", "--max_len", "200", "--gpu_id", "0",
-        "--num_workers", "8", "--num_train_epochs", "50", "--patience", "20",
+        "--num_workers", os.environ.get("NUM_WORKERS", str(min(2, os.cpu_count() or 1))), "--num_train_epochs", "50", "--patience", "20",
         "--ts_user", "9", "--ts_item", "4", "--freeze", "--log",
         "--user_sim_func", "kd", "--alpha", "0.1", "--use_cross_att"]
 
@@ -96,7 +96,10 @@ def main():
                 os.replace(lp + ".part", lp)
                 print(f"[done] {tag} seed{seed}", flush=True)
             else:
-                sys.exit(f"[fail] {tag} seed{seed} (exit {p.returncode}); see {lp}.part")
+                tail = open(lp + ".part", encoding="utf-8", errors="ignore").read().splitlines()[-25:]
+                print("\n".join(tail))
+                hint = " (killed by a signal: usually out of RAM)" if p.returncode < 0 else ""
+                sys.exit(f"[fail] {tag} seed{seed} (exit {p.returncode}{hint}); see {lp}.part")
     summary()
 
 if __name__ == "__main__":
