@@ -63,6 +63,11 @@ def summary():
         for seed in SEEDS:
             line = test_line(log_path(tag, seed))
             status = line.split("] ", 1)[1] if line else "not finished"
+            if line:
+                text = open(log_path(tag, seed), encoding="utf-8", errors="ignore").read()
+                best = re.findall(r"The best epoch is (\d+)", text)
+                n_eval = len(re.findall(r"\[EVAL\] epoch=", text))
+                status += f"  (best epoch {best[-1] if best else '?'}, {n_eval} epochs trained)"
             print(f"{tag:>14} seed{seed}: {status}")
             if line:
                 for k, v in re.findall(r"(\S+@\d+)=([\d.]+)", line):

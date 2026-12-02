@@ -180,8 +180,12 @@ class Trainer(object):
                     (best_res['NDCG@10'], best_res['HR@10']))
         
 
-        self._load_best_for_eval()   # <= 이 한 줄
-        res = self.eval(test=True)
+        self.logger.info('Trained epochs: %d (stopped early: %s)' %
+                    (len(res_list), self.stopper.early_stop))
+        self._load_best_for_eval()
+        # pass the best epoch so the [TEST] line shows which checkpoint was tested
+        # (before this, eval() used its default epoch=0 and every run printed epoch=0)
+        res = self.eval(epoch=best_epoch, test=True)
         return res, best_epoch
     
 
