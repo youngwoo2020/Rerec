@@ -27,7 +27,7 @@ parser.add_argument("--model_name",
                     help="model name")
 parser.add_argument("--dataset", 
                     default="toys", 
-                    choices=["yelp", "fashion", "beauty","toys","movie",],  # preprocess by myself
+                    choices=["yelp", "fashion", "beauty", "toys", "movie", "movies"],  # preprocess by myself
                     help="Choose the dataset")
 parser.add_argument("--inter_file",
                     default="inter", 
