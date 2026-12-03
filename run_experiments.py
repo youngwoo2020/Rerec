@@ -9,6 +9,15 @@ Colab disconnect just run it again (an interrupted run restarts from epoch 0).
     TAGS=s_s2 SEEDS=42 python run_experiments.py
     python run_experiments.py --summary             # only print the results table
 
+Extra knobs (all optional; the defaults reproduce the earlier runs):
+    RUN=causal EXTRA_ARGS="--causal" python run_experiments.py
+        RUN names a separate results folder results/<dataset>/<RUN>/<TAG>/ so
+        new settings never mix with old logs; EXTRA_ARGS go to main.py.
+    MODEL_NAME=sasrec TAGS=s RUN=causal EXTRA_ARGS="--causal" python run_experiments.py
+        plain ID-only SASRec baseline (the TAG only satisfies the file check).
+Each finished run also leaves seed<N>_ranks.npz (per-user test ranks) next
+to its log, for analysis/breakdown.py.
+
 TAG is the suffix of data/<dataset>/handled/itm_emb_np_<TAG>.pkl made by
 8.item_embedding.py (PARTS=s -> "s", PARTS=s,s2,s3,s4 -> "s_s2_s3_s4").
 """
@@ -19,7 +28,9 @@ TAGS = [t for t in os.environ.get("TAGS", "s,s_s2_s3_s4").split(",") if t]
 SEEDS = [int(s) for s in os.environ.get("SEEDS", "42,43,44").split(",") if s]
 MODEL = os.environ.get("MODEL_NAME", "llmesr_sasrec")
 H = f"data/{DATASET}/handled"
-RES = f"results/{DATASET}"
+RUN = os.environ.get("RUN", "")
+EXTRA = os.environ.get("EXTRA_ARGS", "").split()
+RES = os.path.join(f"results/{DATASET}", RUN, MODEL) if (RUN or MODEL != "llmesr_sasrec") else f"results/{DATASET}"
 
 # settings from experiments/beauty.bash
 ARGS = ["--dataset", DATASET, "--model_name", MODEL, "--hidden_size", "64",
@@ -57,7 +68,7 @@ def prepare_embeddings(tag):
     shutil.copy(p128, os.path.join(H, "pca_itm_emb_np.pkl"))
 
 def summary():
-    print(f"\n=== {DATASET} / {MODEL} ===")
+    print(f"\n=== {DATASET} / {MODEL} {RUN} {' '.join(EXTRA)} ===")
     for tag in TAGS:
         vals = {}
         for seed in SEEDS:
@@ -88,8 +99,9 @@ def main():
         for seed in todo:
             lp = log_path(tag, seed)
             print(f"[run] {tag} seed{seed} -> {lp}", flush=True)
-            cmd = [sys.executable, "-u", "main.py", *ARGS, "--seed", str(seed),
-                   "--check_path", f"{tag}_seed{seed}"]
+            ck = f"{RUN + '_' if RUN else ''}{tag}_seed{seed}"
+            cmd = [sys.executable, "-u", "main.py", *ARGS, *EXTRA, "--seed", str(seed),
+                   "--check_path", ck]
             with open(lp + ".part", "w", encoding="utf-8") as f:
                 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 for line in p.stdout:
@@ -99,6 +111,9 @@ def main():
                 p.wait()
             if p.returncode == 0 and test_line(lp + ".part"):
                 os.replace(lp + ".part", lp)
+                rk = os.path.join("saved", DATASET, MODEL, ck, "test_ranks.npz")
+                if os.path.exists(rk):
+                    shutil.copy(rk, os.path.join(RES, tag, f"seed{seed}_ranks.npz"))
                 print(f"[done] {tag} seed{seed}", flush=True)
             else:
                 tail = open(lp + ".part", encoding="utf-8", errors="ignore").read().splitlines()[-25:]

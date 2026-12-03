@@ -79,8 +79,9 @@ class Multi_CrossAttention(nn.Module):
     """
     forward时，第一个参数用于计算query，第二个参数用于计算key和value
     """
-    def __init__(self,hidden_size,all_head_size,head_num):
+    def __init__(self,hidden_size,all_head_size,head_num,causal=False):
         super().__init__()
+        self.causal = causal    # also block attention to later positions
         self.hidden_size    = hidden_size       # 输入维度
         self.all_head_size  = all_head_size     # 输出维度
         self.num_heads      = head_num          # 注意头的数量
@@ -122,6 +123,10 @@ class Multi_CrossAttention(nn.Module):
 
         # attention_mask = attention_mask.eq(0)
         attention_mask = (log_seqs == 0).unsqueeze(1).repeat(1, log_seqs.size(1), 1).unsqueeze(1)
+        if self.causal:
+            L = log_seqs.size(1)
+            future = torch.triu(torch.ones((L, L), dtype=torch.bool, device=log_seqs.device), diagonal=1)
+            attention_mask = attention_mask | future.view(1, 1, L, L)
 
         attention = CalculateAttention()(q_s,k_s,v_s,attention_mask)
         # attention : [batch_size , seq_length , num_heads * h_size]

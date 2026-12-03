@@ -21,6 +21,7 @@ parser.add_argument("--model_name",
                     default='llmesr_sasrec',
                     choices=[
                     "llmesr_sasrec", "llmesr_bert4rec", "llmesr_gru4rec",
+                    "sasrec",   # plain ID-only SASRec baseline (random init, no text)
                     ],
                     type=str, 
                     required=False,
@@ -197,6 +198,14 @@ parser.add_argument("--split_backbone",
                     default=False,
                     action="store_true",
                     help="whether use a split backbone")
+parser.add_argument("--causal",
+                    default=False,
+                    action="store_true",
+                    help="causal (left-to-right) attention in SASRec self-attention and the dual-view cross-attention")
+parser.add_argument("--eval_init",
+                    default=False,
+                    action="store_true",
+                    help="also evaluate on validation before the first training step (logged as epoch=-1)")
 parser.add_argument("--co_view",
                     default=False,
                     action="store_true",
@@ -290,7 +299,7 @@ def main():
         generator = GeneratorAllUser(args, logger, device)
     elif args.model_name in ["llmesr_bert4rec"]:
         generator = BertGeneratorAllUser(args, logger, device)
-    elif args.model_name in ["llmesr_sasrec"]:
+    elif args.model_name in ["llmesr_sasrec", "sasrec"]:
         generator = Seq2SeqGeneratorAllUser(args, logger, device)
     else:
         raise ValueError

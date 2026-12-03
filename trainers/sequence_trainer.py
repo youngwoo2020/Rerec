@@ -107,6 +107,13 @@ class SeqTrainer(Trainer):
 
         if test:
             record_csv(self.args, res_dict)
+            # per-user ranks, so tail/head breakdowns and paired significance
+            # tests can be computed afterwards (analysis/breakdown.py)
+            np.savez_compressed(os.path.join(self.args.output_dir, "test_ranks.npz"),
+                                rank=pred_rank.detach().cpu().numpy().astype(np.int32),
+                                target=target_items.detach().cpu().numpy().astype(np.int64),
+                                seq_len=seq_len.detach().cpu().numpy().astype(np.int32),
+                                item_pop=np.asarray(self.item_pop))
 
         return res_dict
 
