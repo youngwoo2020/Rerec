@@ -9,6 +9,10 @@ attribute names from item2attributes.json), but:
 Only depends on the interactions, so run it once per dataset/period.
 
 Run from the repo root:  python 9.user_embedding.py   (needs OPENAI_API_KEY)
+
+SPLIT=temporal uses only interactions before T1 of the global time split
+(art/00_build_events.py) and writes user_emb_np_temporal.pkl, so LLM-ESR's
+similar users carry no validation/test information under --split temporal.
 """
 import os, json, time, pickle, random
 from collections import defaultdict
@@ -30,6 +34,16 @@ with open(os.path.join(P, "inter.txt")) as f:
         u, i = line.rstrip().split(" ")
         User[int(u)].append(int(i))
 user_train = {u: (s[:-2] if len(s) >= 3 else s) for u, s in User.items()}
+SPLIT = os.environ.get("SPLIT", "loo")
+SUF = "_temporal" if SPLIT == "temporal" else ""
+if SPLIT == "temporal":
+    T1 = json.load(open(os.path.join(P, "art", "split_meta.json")))["T1"]
+    user_train = {u: [] for u in User}
+    with open(os.path.join(P, "art", "inter_time.txt")) as f:
+        for line in f:
+            u, i, t = map(int, line.split())
+            if t < T1:
+                user_train[u].append(i)
 
 # ===== prompt (notebook 9 cells 8-9) =====
 id_map = json.load(open(os.path.join(P, "id_map.json")))
@@ -44,7 +58,7 @@ def item_text(iid):
 
 def user_prompt(history):
     tmpl = "The user has visited following fashions: \n<HISTORY> \nplease conclude the user's perference."
-    h = ", ".join(item_text(i) for i in history)
+    h = ", ".join(item_text(i) for i in history) or "nothing yet"
     if len(h) > 8000:
         h = h[-8000:]
     return tmpl.replace("<HISTORY>", h)
@@ -53,11 +67,11 @@ user_data = {str(u): user_prompt(h) for u, h in user_train.items()}
 n_users = max(User)
 assert set(user_data) == {str(i) for i in range(1, n_users + 1)}, "user ids are not 1..N"
 print(f"users={len(user_data):,} ~tokens={sum(map(len, user_data.values()))/4/1e6:.1f}M (model {MODEL})")
-with open(os.path.join(P, "user_str.json"), "w") as f:
+with open(os.path.join(P, f"user_str{SUF}.json"), "w") as f:
     json.dump(user_data, f)
 
 # ===== embed (resumable) =====
-ckpt = os.path.join(P, "user_emb.pkl")
+ckpt = os.path.join(P, f"user_emb{SUF}.pkl")
 user_emb = pickle.load(open(ckpt, "rb")) if os.path.exists(ckpt) else {}
 user_emb = {str(k): v for k, v in user_emb.items()}
 if user_emb:
@@ -96,5 +110,5 @@ for b in tqdm(batches, desc="Embedding(users)", unit="batch"):
 save()
 
 emb = np.array([user_emb[str(i)] for i in range(1, n_users + 1)])
-pickle.dump(emb, open(os.path.join(P, "user_emb_np.pkl"), "wb"))
-print(f"saved {emb.shape} -> {P}/user_emb_np.pkl")
+pickle.dump(emb, open(os.path.join(P, f"user_emb_np{SUF}.pkl"), "wb"))
+print(f"saved {emb.shape} -> {P}/user_emb_np{SUF}.pkl")

@@ -10,6 +10,10 @@ This script reads them and prints, per configuration (mean over seeds):
                   (the split the paper text describes)
   * Tail / Head users: sequence length < --ts_user, and top 20% longest users
   * Target-item popularity buckets (quintiles of the test targets)
+  * Review-evidence buckets of the target item: 0 / 1-2 / 3-9 / 10+ training
+    interactions. In Amazon every interaction carries a review, so with
+    --pop_source train (saved in the npz) this is the number of usable reviews,
+    the grouping hypothesis H3 of the ART design is tested on.
 
 With --base, every other configuration is compared with it per user
 (NDCG@10 averaged over the seeds), with a bootstrap 95% CI of the difference
@@ -34,7 +38,11 @@ def load(cfg_dir):
     return runs
 
 
-def per_user(rank, k=10):
+K = 10
+
+
+def per_user(rank, k=None):
+    k = k or K
     hit = (rank < k).astype(float)
     ndcg = np.where(rank < k, 1.0 / np.log2(rank + 2.0), 0.0)
     return hit, ndcg
@@ -56,6 +64,8 @@ def groups(run, ts_item, ts_user):
         f"tail user (len<{ts_user})": L < ts_user,
         "head user (top 20% len)": L >= user_cut,
     }
+    for lo, hi, name in [(0, 0, "0"), (1, 2, "1-2"), (3, 9, "3-9"), (10, np.inf, "10+")]:
+        g[f"evidence {name}"] = (tp >= lo) & (tp <= hi)
     edges = [-np.inf, *np.unique(q), np.inf]      # popularity ties can merge buckets
     for i in range(len(edges) - 1):
         g[f"target pop Q{i+1} ({edges[i]:.0f},{edges[i+1]:.0f}]"] = (tp > edges[i]) & (tp <= edges[i + 1])
@@ -65,7 +75,7 @@ def groups(run, ts_item, ts_user):
 def table(name, runs, ts_item, ts_user):
     print(f"\n### {name}  ({len(runs)} seeds, {len(runs[0]['rank'])} test users)")
     g0 = groups(runs[0], ts_item, ts_user)
-    print(f"{'group':38s} {'n':>8s} {'share':>6s} {'HR@10':>16s} {'NDCG@10':>16s}")
+    print(f"{'group':38s} {'n':>8s} {'share':>6s} {'HR@'+str(K):>16s} {'NDCG@'+str(K):>16s}")
     for gname in g0:
         hs, ns = [], []
         for r in runs:
@@ -84,7 +94,7 @@ def compare(name, runs, base_runs, ts_item, ts_user, n_boot=2000, seed=0):
     if a.shape != b.shape:
         print(f"[skip] {name}: different test users ({a.shape} vs {b.shape})"); return
     rng = np.random.default_rng(seed)
-    print(f"\n### {name} minus base: NDCG@10 per user, mean over seeds")
+    print(f"\n### {name} minus base: NDCG@{K} per user, mean over seeds")
     for gname, m in groups(base_runs[0], ts_item, ts_user).items():
         if gname.startswith("target pop"):
             continue
@@ -110,7 +120,10 @@ def main():
     ap.add_argument("--base", help="config folder to compare the others against")
     ap.add_argument("--ts_item", type=int, default=4)
     ap.add_argument("--ts_user", type=int, default=9)
+    ap.add_argument("--k", type=int, default=10, help="cut-off for HR/NDCG (use 20 too with --full_rank runs)")
     a = ap.parse_args()
+    global K
+    K = a.k
     loaded = {d: load(d) for d in a.dirs}
     for d, runs in loaded.items():
         table(d, runs, a.ts_item, a.ts_user)
