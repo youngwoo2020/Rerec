@@ -16,8 +16,10 @@ measure AUC of telling the true next item b from a random held-out item:
 Test 2, real tail: validation targets b with <= 2 usable reviews,
 query = the last input item, negatives = random tail items. meta vs meta+pred.
 
-GO if review > meta (signal exists) and meta+pred > meta on both tests
-(signal transfers). Otherwise the paper becomes the analysis paper (see
+GO if the 95% CI of review - meta is above 0 (signal exists) and the CI of
+meta+pred - meta is above 0 on both tests (signal transfers).
+META_EMB=<pkl> uses that metadata embedding (e.g. the OpenAI one ART uses)
+instead of encoding metadata with ENCODER; reviews still use ENCODER. Otherwise the paper becomes the analysis paper (see
 design doc).
 
     DATASET=beauty python art/02_signal_check.py
@@ -81,7 +83,13 @@ def unit(X):
 
 # ---- metadata embedding, all items ----
 meta_txt = [C.item_meta_text(i, item2meta)[:4000] for i in range(1, N + 1)]
-M = encode(meta_txt, os.path.join(A, f"enc_meta_{enc_tag}.npy"))
+if os.environ.get("META_EMB"):     # e.g. data/beauty/handled/itm_emb_np_s_s2_s3.pkl (OpenAI, what ART uses)
+    import pickle
+    M = np.asarray(pickle.load(open(os.environ["META_EMB"], "rb")), np.float32)
+    assert len(M) == N, (M.shape, N)
+    print(f"[meta] {os.environ['META_EMB']} {M.shape}")
+else:
+    M = encode(meta_txt, os.path.join(A, f"enc_meta_{enc_tag}.npy"))
 M = np.vstack([np.zeros((1, M.shape[1]), np.float32), M])          # row = item id
 
 # ---- review rows to encode: the MAX_REV most recent usable ones per item, any protocol ----
@@ -101,10 +109,21 @@ else:
 row_pos = {r: k for k, r in enumerate(rows)}
 
 
-def pair_auc(score, a, b, negs):
-    """AUC over pairs: s(a,b_true) vs s(a,b_neg) with one random negative per pair."""
+def pair_ind(score, a, b, negs):
+    """Per pair: 1 if s(a,b_true) > s(a,b_neg), 0.5 on ties (mean = AUC)."""
     sp, sn = score(a, b), score(a, negs)
-    return float(np.mean(sp > sn) + 0.5 * np.mean(sp == sn))
+    return (sp > sn) + 0.5 * (sp == sn)
+
+
+def summarize(ind, base="meta", n_boot=1000):
+    """AUC per scorer, and its paired difference to `base` with a bootstrap 95% CI."""
+    out = {}
+    idx = rng.integers(0, len(ind[base]), (n_boot, len(ind[base])))
+    for name, v in ind.items():
+        d = v - ind[base]
+        lo, hi = np.percentile(d[idx].mean(1), [2.5, 97.5]) if name != base else (0.0, 0.0)
+        out[name] = {"auc": float(v.mean()), "diff": float(d.mean()), "ci": [float(lo), float(hi)]}
+    return out
 
 
 report = {}
@@ -149,7 +168,7 @@ for proto in ("loo", "temporal"):
     keep = held_set[b_all] & (n_use[a_all] >= N_MIN) & (a_all != b_all)
     a1, b1 = a_all[keep], b_all[keep]
     neg1 = rng.choice(held, len(b1))
-    t1 = {name: pair_auc(f, a1, b1, neg1) for name, f in sc.items()} if len(a1) else {}
+    t1 = summarize({name: pair_ind(f, a1, b1, neg1) for name, f in sc.items()}) if len(a1) else {}
 
     # real tail: validation targets with <= 2 usable reviews
     if proto == "loo":
@@ -168,21 +187,22 @@ for proto in ("loo", "temporal"):
     sc2 = {"meta": cos(Mu, Mu),
            "meta+pred": lambda a, b: 0.5 * (np.sum(Mu[a] * Mu[b], 1) + np.sum(Q[a] * Pu[b], 1))}
     neg2 = rng.choice(tail_items, len(b2)) if len(tail_items) else b2
-    t2 = {name: pair_auc(f, a2, b2, neg2) for name, f in sc2.items()} if len(a2) else {}
+    t2 = summarize({name: pair_ind(f, a2, b2, neg2) for name, f in sc2.items()}) if len(a2) else {}
 
-    go_signal = t1.get("review (oracle)", 0) > t1.get("meta", 1) + 0.005
-    go_transfer = (t1.get("meta+pred", 0) > t1.get("meta", 1) + 0.005) and (t2.get("meta+pred", 0) > t2.get("meta", 1))
+    lo = lambda t, k: t.get(k, {}).get("ci", [-1, -1])[0]
+    go_signal = lo(t1, "review (oracle)") > 0                       # CI of the gain excludes 0
+    go_transfer = lo(t1, "meta+pred") > 0 and lo(t2, "meta+pred") > 0
     report[proto] = {"rich_items": int(len(rich)), "held_out": int(len(held)), "ridge_R2_heldout": float(r2),
                      "test1_pairs": int(len(a1)), "test1_auc": t1, "test2_pairs": int(len(a2)), "test2_auc": t2,
                      "GO_signal": bool(go_signal), "GO_transfer": bool(go_transfer)}
     print(f"\n=== {DS} / {proto} ({ENCODER}) ===")
     print(f"rich items (>= {N_MIN} reviews): {len(rich):,}; held out {len(held):,}; ridge R2 on held-out = {r2:.3f}")
     print(f"Test 1 (held-out rich items, {len(a1):,} transitions):")
-    for kname, val in t1.items():
-        print(f"   {kname:16s} AUC {val:.4f}")
+    for kname, v in t1.items():
+        print(f"   {kname:16s} AUC {v['auc']:.4f}   vs meta {v['diff']:+.4f} [{v['ci'][0]:+.4f}, {v['ci'][1]:+.4f}]")
     print(f"Test 2 (validation targets with <= 2 reviews, {len(a2):,} cases):")
-    for kname, val in t2.items():
-        print(f"   {kname:16s} AUC {val:.4f}")
+    for kname, v in t2.items():
+        print(f"   {kname:16s} AUC {v['auc']:.4f}   vs meta {v['diff']:+.4f} [{v['ci'][0]:+.4f}, {v['ci'][1]:+.4f}]")
     print(f"-> signal exists: {'YES' if go_signal else 'NO'};  transfers to tail: {'YES' if go_transfer else 'NO'}")
 
 json.dump(report, open(os.path.join(A, "check_B_signal.json"), "w"), indent=1)
