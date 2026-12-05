@@ -6,6 +6,13 @@
 
 **런타임 → 런타임 유형 변경 → GPU(A100 권장)** 를 먼저 고르세요. CPU 런타임이면 학습과 인코딩이 수십~수백 배 느려요. 비교하는 모델은 같은 GPU 종류에서 돌려야 해요.
 
+T4(16GB)에서는 LLM-ESR의 유사 유저 계산이 메모리를 넘어요(`CUDA out of memory ... _sim_feats`). 가능하면 A100을 쓰고, T4라면 아래처럼 나눠서 계산해요. 값은 같고 dropout 난수만 달라지니, 한 번 정하면 모든 LLM-ESR run에 같은 값을 써요.
+
+```python
+%env SIM_CHUNK=1024
+%env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+```
+
 ```python
 %cd /content/drive/MyDrive/Rerec_pakdd
 !git fetch -q origin claude/project-thread-vblm9f && git merge --ff-only FETCH_HEAD
