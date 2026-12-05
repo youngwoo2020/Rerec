@@ -206,6 +206,10 @@ parser.add_argument("--eval_init",
                     default=False,
                     action="store_true",
                     help="also evaluate on validation before the first training step (logged as epoch=-1)")
+parser.add_argument("--resume_file",
+                    default="",
+                    type=str,
+                    help="save the training state here after every epoch and continue from it if it exists (deleted when the run finishes)")
 parser.add_argument("--co_view",
                     default=False,
                     action="store_true",

@@ -18,6 +18,13 @@ Extra knobs (all optional; the defaults reproduce the earlier runs):
 Each finished run also leaves seed<N>_ranks.npz (per-user test ranks) next
 to its log, for analysis/breakdown.py.
 
+Epoch-level resume: while a seed trains, its full training state is saved
+after every epoch to results/.../<TAG>/seed<N>.resume.pt (on Drive, next to
+the log). If Colab disconnects, run the same cell again: the unfinished seed
+continues from the epoch after the last saved one (its log is appended to,
+not overwritten). The file is deleted when the seed finishes. RESUME=0
+turns this off (an interrupted seed then restarts from epoch 0 as before).
+
 TAG is the suffix of data/<dataset>/handled/itm_emb_np_<TAG>.pkl made by
 8.item_embedding.py (PARTS=s -> "s", PARTS=s,s2,s3,s4 -> "s_s2_s3_s4").
 """
@@ -39,10 +46,15 @@ ARGS = ["--dataset", DATASET, "--model_name", MODEL, "--hidden_size", "64",
         "--ts_user", "9", "--ts_item", "4", "--freeze", "--log",
         "--user_sim_func", "kd", "--alpha", "0.1", "--use_cross_att"]
 
+RESUME = os.environ.get("RESUME", "1") != "0"
+
 TEST_RE = re.compile(r"\[TEST\].*")
 
 def log_path(tag, seed):
     return os.path.join(RES, tag, f"seed{seed}.log")
+
+def resume_path(tag, seed):
+    return os.path.join(RES, tag, f"seed{seed}.resume.pt")
 
 def test_line(path):
     if not os.path.exists(path):
@@ -77,7 +89,7 @@ def summary():
             if line:
                 text = open(log_path(tag, seed), encoding="utf-8", errors="ignore").read()
                 best = re.findall(r"The best epoch is (\d+)", text)
-                n_eval = len(re.findall(r"\[EVAL\] epoch=", text))
+                n_eval = len(set(re.findall(r"\[EVAL\] epoch=(-?\d+)", text)))  # a resumed run may log an epoch twice
                 status += f"  (best epoch {best[-1] if best else '?'}, {n_eval} epochs trained)"
             print(f"{tag:>14} seed{seed}: {status}")
             if line:
@@ -102,7 +114,15 @@ def main():
             ck = f"{RUN + '_' if RUN else ''}{tag}_seed{seed}"
             cmd = [sys.executable, "-u", "main.py", *ARGS, *EXTRA, "--seed", str(seed),
                    "--check_path", ck]
-            with open(lp + ".part", "w", encoding="utf-8") as f:
+            rp = resume_path(tag, seed)
+            resuming = RESUME and os.path.exists(rp)
+            if RESUME:
+                cmd += ["--resume_file", rp]
+            if resuming:
+                print(f"   resuming from {rp}", flush=True)
+            with open(lp + ".part", "a" if resuming else "w", encoding="utf-8") as f:
+                if resuming:
+                    f.write("\n===== resumed after a disconnect =====\n"); f.flush()
                 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 for line in p.stdout:
                     f.write(line); f.flush()
@@ -111,6 +131,9 @@ def main():
                 p.wait()
             if p.returncode == 0 and test_line(lp + ".part"):
                 os.replace(lp + ".part", lp)
+                for x in (rp, rp + ".tmp"):
+                    if os.path.exists(x):
+                        os.remove(x)
                 rk = os.path.join("saved", DATASET, MODEL, ck, "test_ranks.npz")
                 if os.path.exists(rk):
                     shutil.copy(rk, os.path.join(RES, tag, f"seed{seed}_ranks.npz"))
