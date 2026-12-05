@@ -70,6 +70,7 @@ class SeqTrainer(Trainer):
         pred_rank = torch.empty(0).to(self.device)
         seq_len = torch.empty(0).to(self.device)
         target_items = torch.empty(0).to(self.device)
+        all_emb = self._all_item_emb() if getattr(self.args, "full_rank", False) else None
 
         # ✅ 진행바 숨김
         for batch in tqdm(test_loader, desc=desc, disable=True):
@@ -78,10 +79,13 @@ class SeqTrainer(Trainer):
             seq_len = torch.cat([seq_len, torch.sum(inputs["seq"]>0, dim=1)])
             target_items = torch.cat([target_items, inputs["pos"]])
             with torch.no_grad():
-                inputs["item_indices"] = torch.cat([inputs["pos"].unsqueeze(1), inputs["neg"]], dim=1)
-                pred_logits = -self.model.predict(**inputs)
-                per_pred_rank = torch.argsort(torch.argsort(pred_logits))[:, 0]
-                pred_rank = torch.cat([pred_rank, per_pred_rank])
+                if getattr(self.args, "full_rank", False):
+                    per_pred_rank = self._full_rank(inputs, all_emb)
+                else:
+                    inputs["item_indices"] = torch.cat([inputs["pos"].unsqueeze(1), inputs["neg"]], dim=1)
+                    pred_logits = -self.model.predict(**inputs)
+                    per_pred_rank = torch.argsort(torch.argsort(pred_logits))[:, 0]
+                pred_rank = torch.cat([pred_rank, per_pred_rank.float()])
 
         res_dict = metric_report(pred_rank.detach().cpu().numpy())
         res_len_dict = metric_len_report(pred_rank.detach().cpu().numpy(), seq_len.detach().cpu().numpy(),
@@ -98,7 +102,7 @@ class SeqTrainer(Trainer):
 
         # ✅ 한 줄 요약만 로그
         # 우선순위 있는 지표만 골라서 출력(있으면)
-        keys_pref = ['HR@10', 'NDCG@10', 'HR@5', 'NDCG@5']
+        keys_pref = ['HR@10', 'NDCG@10', 'HR@20', 'NDCG@20', 'HR@5', 'NDCG@5']
         parts = [f'{k}={res_dict[k]:.5f}' for k in keys_pref if k in res_dict]
         if not parts:  # 없으면 숫자형 전부
             parts = [f'{k}={v:.5f}' for k, v in res_dict.items() if isinstance(v, (int, float))]
@@ -118,6 +122,31 @@ class SeqTrainer(Trainer):
         return res_dict
 
         
+
+
+    @torch.no_grad()
+    def _all_item_emb(self):
+        """Embeddings of items 1..N as the model scores them (same _get_embedding as predict)."""
+        if not hasattr(self.model, "log2feats") or self.args.model_name in ("llmesr_gru4rec", "llmesr_bert4rec"):
+            raise NotImplementedError("--full_rank is implemented for the SASRec family "
+                                      "(sasrec, llmesr_sasrec, art_sasrec)")
+        ids = torch.arange(1, self.item_num + 1, device=self.device).unsqueeze(0)
+        return self.model._get_embedding(ids).squeeze(0)          # (N, C)
+
+
+    @torch.no_grad()
+    def _full_rank(self, inputs, all_emb):
+        """0-based rank of the target among all N items (ties count in the model's favour,
+        as the sampled version does). --mask_seen removes items already in the input."""
+        seq, positions, pos = inputs["seq"], inputs["positions"], inputs["pos"].long()
+        feat = self.model.log2feats(seq, positions)[:, -1, :]      # (B, C)
+        scores = feat @ all_emb.T                                  # (B, N), column j = item j+1
+        tgt = scores.gather(1, (pos - 1).unsqueeze(1))
+        if getattr(self.args, "mask_seen", False):
+            seen = torch.where(seq > 0, seq.long() - 1, (pos - 1).unsqueeze(1))   # padding -> target (restored below)
+            scores = scores.scatter(1, seen, float("-inf"))
+            scores = scores.scatter(1, (pos - 1).unsqueeze(1), tgt)   # never mask the target itself
+        return (scores > tgt).sum(dim=1)
 
 
     def save_user_emb(self):
@@ -337,7 +366,7 @@ class SSEPTTrainer(Trainer):
                     self.writer.add_scalar('Test/{}'.format(k), v, epoch)
 
         # ✅ 한 줄 요약만 로그
-        keys_pref = ['HR@10', 'NDCG@10', 'HR@5', 'NDCG@5']
+        keys_pref = ['HR@10', 'NDCG@10', 'HR@20', 'NDCG@20', 'HR@5', 'NDCG@5']
         parts = [f'{k}={res_dict[k]:.5f}' for k in keys_pref if k in res_dict]
         if not parts:
             parts = [f'{k}={v:.5f}' for k, v in res_dict.items() if isinstance(v, (int, float))]

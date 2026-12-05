@@ -209,8 +209,13 @@ def metric_report(data_rank, topk=10):
             NDCG += 1 / np.log2(rank + 2)
             HT += 1
 
-    return {'NDCG@10': NDCG / len(data_rank),
-            'HR@10': HT / len(data_rank)}
+    res = {'NDCG@10': NDCG / len(data_rank),
+           'HR@10': HT / len(data_rank)}
+    r = np.asarray(data_rank, dtype=float)
+    for k in (5, 20):       # extra cut-offs; @10 above stays the model-selection metric
+        res[f'NDCG@{k}'] = float(np.mean(np.where(r < k, 1.0 / np.log2(r + 2), 0.0)))
+        res[f'HR@{k}'] = float(np.mean(r < k))
+    return res
 
 
 

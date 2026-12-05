@@ -1,5 +1,6 @@
 # here put the import lib
 import os
+import json
 import time
 import pickle
 import numpy as np
@@ -34,6 +35,8 @@ class Generator(object):
     
     def _load_dataset(self):
         '''Load train, validation, test dataset'''
+        if getattr(self.args, "split", "loo") == "temporal":
+            return self._load_temporal()
 
         usernum = 0
         itemnum = 0
@@ -74,6 +77,45 @@ class Generator(object):
 
 
     
+    def _load_temporal(self):
+        """Global time split (art/00_build_events.py): train < T1 <= valid < T2 <= test.
+
+        train[u]   items before T1 ([0] = no training item; the padding id adds no loss
+                   and keeps user u at row u-1, which LLM-ESR's similar-user file needs)
+        valid      input = items before T1, target = first item in [T1, T2)
+        test       input = items before T2, target = first item at/after T2
+        Users without a target (or without any input item) are not evaluated.
+        """
+        base = os.path.join("data", self.dataset, "handled", "art")
+        meta = json.load(open(os.path.join(base, "split_meta.json")))
+        T1, T2 = meta["T1"], meta["T2"]
+        User = defaultdict(list)
+        usernum = itemnum = 0
+        with open(os.path.join(base, "inter_time.txt")) as f:
+            for line in f:
+                u, i, t = map(int, line.split())
+                User[u].append((i, t))
+                usernum, itemnum = max(u, usernum), max(i, itemnum)
+        self.user_num, self.item_num = usernum, itemnum
+        self.train, self.valid, self.test = {}, {}, {}
+        self.eval_valid, self.eval_test = [], []
+        for u in range(1, usernum + 1):
+            seq = User.get(u, [])
+            before1 = [i for i, t in seq if t < T1]
+            before2 = [i for i, t in seq if t < T2]
+            v = [i for i, t in seq if T1 <= t < T2][:1]
+            te = [i for i, t in seq if t >= T2][:1]
+            self.train[u] = before1 if before1 else [0]
+            self.valid[u], self.test[u] = v, te
+            if v and before1:
+                self.eval_valid.append(before1 + v)
+            if te and before2:
+                self.eval_test.append(before2 + te)
+        self.logger.info(f"[temporal split] T1={meta.get('T1_date')} T2={meta.get('T2_date')} "
+                         f"users={usernum} items={itemnum} valid users={len(self.eval_valid)} "
+                         f"test users={len(self.eval_test)}")
+
+
     def make_trainloader(self):
 
         train_dataset = unzip_data(self.train, aug=self.args.aug, aug_num=self.args.aug_seq_len)
@@ -90,7 +132,9 @@ class Generator(object):
 
     def make_evalloader(self, test=False):
 
-        if test:
+        if getattr(self.args, "split", "loo") == "temporal":
+            eval_dataset = self.eval_test if test else self.eval_valid
+        elif test:
             eval_dataset = concat_data([self.train, self.valid, self.test])
 
         else:
@@ -111,12 +155,21 @@ class Generator(object):
     
 
     def get_item_pop(self):
-        """get item popularity according to item index. return a np-array"""
-        all_data = concat_data([self.train, self.valid, self.test])
+        """get item popularity according to item index. return a np-array
+
+        pop_source=all   every interaction, including validation/test (old behaviour)
+        pop_source=train training interactions only (no test information in the groups)
+        """
         pop = np.zeros(self.item_num+1) # item index starts from 0
-        
+        if getattr(self.args, "pop_source", "all") == "train":
+            for items in self.train.values():
+                np.add.at(pop, items, 1)    # counts repeated items too
+            pop[0] = 0
+            return pop
+
+        all_data = concat_data([self.train, self.valid, self.test])
         for items in all_data:
-            pop[items] += 1
+            pop[items] += 1     # old behaviour, kept so earlier runs reproduce
 
         return pop
     

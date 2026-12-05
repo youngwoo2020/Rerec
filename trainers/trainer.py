@@ -8,6 +8,7 @@ from utils.earlystop import EarlyStoppingNew
 from utils.utils import get_n_params
 from models.LLMESR import LLMESR_SASRec, LLMESR_Bert4Rec, LLMESR_GRU4Rec
 from models.SASRec import SASRec_seq
+from models.ART import ART_SASRec
 
 
 
@@ -66,6 +67,8 @@ class Trainer(object):
             self.model = LLMESR_SASRec(self.user_num, self.item_num, self.device, self.args)
         elif self.args.model_name == "sasrec":
             self.model = SASRec_seq(self.user_num, self.item_num, self.device, self.args)
+        elif self.args.model_name == "art_sasrec":
+            self.model = ART_SASRec(self.user_num, self.item_num, self.device, self.args)
         elif self.args.model_name == "llmesr_gru4rec":
             self.model = LLMESR_GRU4Rec(self.user_num, self.item_num, self.device, self.args)
         elif self.args.model_name == "llmesr_bert4rec":
