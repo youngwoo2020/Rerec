@@ -1,7 +1,8 @@
+import os
 import pandas as pd
 
-month = 24
-dataset = 'beauty'
+month = int(os.environ.get("MONTHS") or 24)
+dataset = os.environ.get("DATASET", "beauty")
 path = f"data/handled/{dataset}.parquet"
 out_path = f"data/handled/recent{month}_{dataset}.parquet"
 

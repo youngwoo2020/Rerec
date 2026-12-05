@@ -5,6 +5,8 @@ from tqdm import trange
 from utils.earlystop import EarlyStoppingNew
 from utils.utils import get_n_params
 from models.LLMESR import LLMESR_SASRec, LLMESR_Bert4Rec, LLMESR_GRU4Rec
+from models.SASRec import SASRec_seq
+from models.ART import ART_SASRec
 
 
 
@@ -61,6 +63,10 @@ class Trainer(object):
         '''create your model'''
         if self.args.model_name == "llmesr_sasrec":
             self.model = LLMESR_SASRec(self.user_num, self.item_num, self.device, self.args)
+        elif self.args.model_name == "sasrec":
+            self.model = SASRec_seq(self.user_num, self.item_num, self.device, self.args)
+        elif self.args.model_name == "art_sasrec":
+            self.model = ART_SASRec(self.user_num, self.item_num, self.device, self.args)
         elif self.args.model_name == "llmesr_gru4rec":
             self.model = LLMESR_GRU4Rec(self.user_num, self.item_num, self.device, self.args)
         elif self.args.model_name == "llmesr_bert4rec":
@@ -154,6 +160,10 @@ class Trainer(object):
         res_list = []
         train_time = []
 
+        if getattr(self.args, "eval_init", False):
+            # how good is the model before any training (text-initialised embeddings only)?
+            self.eval(epoch=-1)
+
         for epoch in trange(self.start_epoch, self.start_epoch + int(self.args.num_train_epochs), desc="Epoch"):
 
             t = self._train_one_epoch(epoch)
@@ -180,8 +190,12 @@ class Trainer(object):
                     (best_res['NDCG@10'], best_res['HR@10']))
         
 
-        self._load_best_for_eval()   # <= 이 한 줄
-        res = self.eval(test=True)
+        self.logger.info('Trained epochs: %d (stopped early: %s)' %
+                    (len(res_list), self.stopper.early_stop))
+        self._load_best_for_eval()
+        # pass the best epoch so the [TEST] line shows which checkpoint was tested
+        # (before this, eval() used its default epoch=0 and every run printed epoch=0)
+        res = self.eval(epoch=best_epoch, test=True)
         return res, best_epoch
     
 

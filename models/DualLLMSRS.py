@@ -43,8 +43,8 @@ class DualLLMGRU4Rec(GRU4Rec):
         self.emb_dropout = torch.nn.Dropout(p=args.dropout_rate)
 
         if self.use_cross_att:
-            self.llm2id = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2)
-            self.id2llm = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2)
+            self.llm2id = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2, causal=getattr(args, "causal", False))
+            self.id2llm = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2, causal=getattr(args, "causal", False))
 
         if args.freeze: # freeze the llm embedding
             self.freeze_modules = ["llm_item_emb"]
@@ -124,8 +124,8 @@ class DualLLMSASRec(SASRec_seq):
         self.emb_dropout = torch.nn.Dropout(p=args.dropout_rate)
 
         if self.use_cross_att:
-            self.llm2id = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2)
-            self.id2llm = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2)
+            self.llm2id = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2, causal=getattr(args, "causal", False))
+            self.id2llm = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2, causal=getattr(args, "causal", False))
 
         if args.freeze: # freeze the llm embedding
             self.freeze_modules = ["llm_item_emb"]
@@ -214,8 +214,8 @@ class DualLLMBert4Rec(Bert4Rec):
         self.emb_dropout = torch.nn.Dropout(p=args.dropout_rate)
 
         if self.use_cross_att:
-            self.llm2id = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2)
-            self.id2llm = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2)
+            self.llm2id = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2, causal=getattr(args, "causal", False))
+            self.id2llm = Multi_CrossAttention(args.hidden_size, args.hidden_size, 2, causal=getattr(args, "causal", False))
 
         if args.freeze: # freeze the llm embedding
             self.freeze_modules = ["llm_item_emb"]

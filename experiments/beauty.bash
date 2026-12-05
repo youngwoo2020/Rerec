@@ -1,7 +1,7 @@
 ## LLM-ESR -- SASRec, Bert4Rec, GRU4Rec
 gpu_id=0
 dataset="beauty"
-seed_list=(42, 43, 44)
+seed_list=(${SEEDS:-42 43 44})   # no commas: "42," is not an int
 ts_user=9
 ts_item=4
 

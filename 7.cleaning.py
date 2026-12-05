@@ -2,13 +2,14 @@ import os
 import shutil
 
 # ===== 변수 =====
-recent_month = ''
+recent_month = f"recent{os.environ['MONTHS']}_" if os.environ.get('MONTHS') else ''
 k_core = 3
-k_reps = 5
-dataset = 'beauty'
+k_reps = int(os.environ.get('K_REPS', 5))
+dataset = os.environ.get('DATASET', 'beauty')
 
 src_dir = "data/handled"
 dst_dir = f"data/{dataset}/handled"
+os.makedirs(dst_dir, exist_ok=True)
 
 # 매핑: {표준파일명: 원래 suffix}
 file_map = {

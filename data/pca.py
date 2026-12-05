@@ -2,7 +2,7 @@ import pickle
 import os
 from sklearn.decomposition import PCA
 
-dataset = "beauty"
+dataset = os.environ.get("DATASET", "beauty")
 month = ""
 llm_item_emb = pickle.load(open(os.path.join(dataset+"/handled/", month+"itm_emb_np.pkl"), "rb"))
 

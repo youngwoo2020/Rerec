@@ -21,13 +21,15 @@ parser.add_argument("--model_name",
                     default='llmesr_sasrec',
                     choices=[
                     "llmesr_sasrec", "llmesr_bert4rec", "llmesr_gru4rec",
+                    "sasrec",   # plain ID-only SASRec baseline (random init, no text)
+                    "art_sasrec",   # ART: ID + gated side features (aspect profile / metadata), models/ART.py
                     ],
                     type=str, 
                     required=False,
                     help="model name")
 parser.add_argument("--dataset", 
                     default="toys", 
-                    choices=["yelp", "fashion", "beauty","toys","movie",],  # preprocess by myself
+                    choices=["yelp", "fashion", "beauty", "toys", "movie", "movies"],  # preprocess by myself
                     help="Choose the dataset")
 parser.add_argument("--inter_file",
                     default="inter", 
@@ -197,6 +199,44 @@ parser.add_argument("--split_backbone",
                     default=False,
                     action="store_true",
                     help="whether use a split backbone")
+parser.add_argument("--causal",
+                    default=False,
+                    action="store_true",
+                    help="causal (left-to-right) attention in SASRec self-attention and the dual-view cross-attention")
+parser.add_argument("--eval_init",
+                    default=False,
+                    action="store_true",
+                    help="also evaluate on validation before the first training step (logged as epoch=-1)")
+parser.add_argument("--split",
+                    default="loo",
+                    choices=["loo", "temporal"],
+                    help="loo: leave-one-out (last 2 items = valid/test). temporal: global time split "
+                         "from data/<ds>/handled/art/ (art/00_build_events.py)")
+parser.add_argument("--full_rank",
+                    default=False,
+                    action="store_true",
+                    help="rank the target against ALL items instead of 100 sampled negatives")
+parser.add_argument("--mask_seen",
+                    default=False,
+                    action="store_true",
+                    help="with --full_rank: never rank items already in the input sequence above the target")
+parser.add_argument("--pop_source",
+                    default="all",
+                    choices=["all", "train"],
+                    help="item popularity for head/tail groups: all interactions (old behaviour, includes "
+                         "test) or training interactions only")
+parser.add_argument("--art_feats",
+                    default="profile",
+                    choices=["profile", "meta", "meta+profile"],
+                    help="ART side features")
+parser.add_argument("--art_profile",
+                    default="loo_shrink",
+                    type=str,
+                    help="ART profile file art/profile_<name>.pkl, e.g. loo_shrink, temporal_obs, loo_revemb")
+parser.add_argument("--art_gate",
+                    default="count",
+                    choices=["none", "count", "learned"],
+                    help="how ART mixes ID and side embeddings")
 parser.add_argument("--co_view",
                     default=False,
                     action="store_true",
@@ -263,6 +303,7 @@ parser.add_argument("--log",
 torch.autograd.set_detect_anomaly(True)
 
 args = parser.parse_args()
+args.need_sim = args.model_name.startswith("llmesr")   # only LLM-ESR uses the similar-user file
 set_seed(args.seed) # fix the random seed
 args.output_dir = os.path.join(args.output_dir, args.dataset)
 args.pretrain_dir = os.path.join(args.output_dir, args.pretrain_dir)
@@ -290,7 +331,7 @@ def main():
         generator = GeneratorAllUser(args, logger, device)
     elif args.model_name in ["llmesr_bert4rec"]:
         generator = BertGeneratorAllUser(args, logger, device)
-    elif args.model_name in ["llmesr_sasrec"]:
+    elif args.model_name in ["llmesr_sasrec", "sasrec", "art_sasrec"]:
         generator = Seq2SeqGeneratorAllUser(args, logger, device)
     else:
         raise ValueError

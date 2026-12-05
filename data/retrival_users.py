@@ -6,10 +6,12 @@ from collections import defaultdict
 import faiss
 
 # ===== 설정 =====
-dataset = "beauty"
+dataset = os.environ.get("DATASET", "beauty")
 base = f"./{dataset}/handled"
 recent_month = ""
 topk = 100
+# SPLIT=temporal: neighbours from user_emb_np_temporal.pkl -> sim_user_100_temporal.pkl
+SUF = "_temporal" if os.environ.get("SPLIT", "loo") == "temporal" else ""
 
 # ===== 1) inter_seq에서 현재 활성 유저 목록/순서 추출 =====
 inter_path = os.path.join(base, recent_month + "inter_seq.txt")
@@ -54,7 +56,7 @@ else:
 user_rows = np.array([int(uid) - 1 for uid in user_order_ids], dtype=np.int64)
 
 # ===== 3) 유저 임베딩 로드 & inter_seq 순서로 정렬 =====
-emb_path = os.path.join(base, recent_month + "user_emb_np.pkl")
+emb_path = os.path.join(base, recent_month + f"user_emb_np{SUF}.pkl")
 user_emb_all = pickle.load(open(emb_path, "rb"))
 user_emb_all = np.asarray(user_emb_all, dtype=np.float32)
 
@@ -91,7 +93,7 @@ out_dir = base
 os.makedirs(out_dir, exist_ok=True)
 
 # (A) 행 인덱스 기반 이웃행렬(소비 코드가 같은 재정렬을 할 경우에 사용)
-out_a = os.path.join(out_dir, recent_month + f"sim_user_{topk}.pkl")
+out_a = os.path.join(out_dir, recent_month + f"sim_user_{topk}{SUF}.pkl")
 tmp_a = out_a + ".tmp"
 with open(tmp_a, "wb") as f:
     pickle.dump(final_rank, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -101,7 +103,7 @@ os.replace(tmp_a, out_a)
 print("Saved:", out_a, final_rank.shape)
 
 # (B) user_id(1..N) 기준 이웃행렬(일반적으로 이게 쓰기 쉬움)
-out_b = os.path.join(out_dir, recent_month + f"sim_users_uid_{topk}.pkl")
+out_b = os.path.join(out_dir, recent_month + f"sim_users_uid_{topk}{SUF}.pkl")
 tmp_b = out_b + ".tmp"
 with open(tmp_b, "wb") as f:
     pickle.dump(final_rank_user_ids, f, protocol=pickle.HIGHEST_PROTOCOL)

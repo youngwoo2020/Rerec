@@ -6,8 +6,8 @@ import os
 true=True
 false=False
 
-recent_month = ''
-dataset_name = 'beauty'
+recent_month = f"recent{os.environ['MONTHS']}_" if os.environ.get('MONTHS') else ''
+dataset_name = os.environ.get('DATASET', 'beauty')
 k_core = 3
 
 

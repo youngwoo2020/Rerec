@@ -8,6 +8,19 @@ from utils.utils import random_neq
 import pickle
 
 
+def load_sim_users(args):
+    """LLM-ESR's similar-user matrix; None for models that do not use it.
+
+    With --split temporal the file must be built from pre-T1 data only:
+    SPLIT=temporal python 9.user_embedding.py, then SPLIT=temporal python retrival_users.py
+    (from data/), which writes sim_user_100_temporal.pkl.
+    """
+    if not getattr(args, "need_sim", True):
+        return None
+    name = "sim_user_100_temporal.pkl" if getattr(args, "split", "loo") == "temporal" else "sim_user_100.pkl"
+    return pickle.load(open(os.path.join("./data/" + args.dataset + "/handled/", name), "rb"))
+
+
 class SeqDataset(Dataset):
     '''The train dataset for Sequential recommendation'''
 
@@ -213,7 +226,7 @@ class Seq2SeqDatasetAllUser(Seq2SeqDataset):
 
         super().__init__(args, data, item_num, max_len, neg_num)
         self.sim_user_num = args.sim_user_num
-        self.sim_users = pickle.load(open(os.path.join("./data/"+args.dataset+"/handled/", "sim_user_100.pkl"), "rb"))
+        self.sim_users = load_sim_users(args)
         self.var_name = ["seq", "pos", "neg", "positions", "user_id", "sim_seq", "sim_positions"]
 
 
@@ -253,6 +266,9 @@ class Seq2SeqDatasetAllUser(Seq2SeqDataset):
         positions = np.array(positions)
 
         ### get the sequence of similar user
+        if self.sim_users is None:      # models other than LLM-ESR never read these
+            z = np.zeros((self.sim_user_num, self.max_len), dtype=np.int32)
+            return seq, pos, neg, positions, index, z, z
         sim_users = self.sim_users[index][:self.sim_user_num]
         sim_seq, sim_positions = [], []
         for sim_user in sim_users:

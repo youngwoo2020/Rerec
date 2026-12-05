@@ -16,6 +16,10 @@ class SASRecBackbone(nn.Module):
         super().__init__()
 
         self.dev = device
+        # --causal: block attention to later positions. Without it every
+        # position also sees the items after it, so the seq-to-seq training
+        # loss (target at t = input at t+1) can be solved by copying.
+        self.causal = getattr(args, "causal", False)
         self.attention_layernorms = torch.nn.ModuleList() # to be Q for self-attention
         self.attention_layers = torch.nn.ModuleList()
         self.forward_layernorms = torch.nn.ModuleList()
@@ -51,8 +55,11 @@ class SASRecBackbone(nn.Module):
         for i in range(len(self.attention_layers)):
             seqs = torch.transpose(seqs, 0, 1)
             Q = self.attention_layernorms[i](seqs)
-            mha_outputs, _ = self.attention_layers[i](Q, seqs, seqs,)
-                                                    #   attn_mask=attention_mask)
+            if self.causal:
+                mha_outputs, _ = self.attention_layers[i](Q, seqs, seqs,
+                                                          attn_mask=attention_mask)
+            else:   # original behaviour (no mask)
+                mha_outputs, _ = self.attention_layers[i](Q, seqs, seqs,)
             seqs = Q + mha_outputs
             seqs = torch.transpose(seqs, 0, 1)
 

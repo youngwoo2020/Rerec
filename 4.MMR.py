@@ -1,24 +1,34 @@
-# !pip uninstall -y torch torchvision torchaudio
-# !pip install -U torch==2.3.1 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
-# !pip install -U sentence-transformers
-# !pip install pysbd
+# !pip install -U sentence-transformers pysbd
+#
+# Fast + resumable version of the MMR representative-sentence step.
+# Selection logic is the same as the original per-item script:
+#   reviews -> sentences (pysbd) -> MiniLM embeddings (L2 norm)
+#   -> greedy cosine dedup (> DUP_THR) -> recency weights -> MMR top-K
+# What changed is only *how* it runs:
+#   A) sentence splitting for all items, multiprocess, saved in parts
+#   B) every unique sentence is embedded once, in big GPU batches,
+#      saved in chunks (.npy)
+#   C) dedup + MMR per item (block-wise matmul on GPU for big items),
+#      results saved in parts
+# Every stage writes its parts into a cache folder next to OUT_PATH
+# (on Drive), so a runtime disconnect resumes from the last finished part.
+# Delete the cache folder (or set MMR_RESET=1) to start from scratch.
 
 # ==== Imports ====
-import re, unicodedata, numpy as np, pandas as pd
+import os, re, json, glob, time, pickle, unicodedata, shutil
+import numpy as np, pandas as pd
 from typing import List
-from datetime import timedelta
 import pysbd
-from sentence_transformers import SentenceTransformer
 
-month = ''
+recent_month = f"recent{os.environ['MONTHS']}_" if os.environ.get('MONTHS') else ''
 k_core = 3
-k_reps = 5
-dataset = 'beauty'
+k_reps = int(os.environ.get('K_REPS', 5))
+dataset = os.environ.get('DATASET', 'beauty')
 
 # ==== Config ====
 
-IN_PATH  = f"data/handled/kcore{k_core}_{dataset}_af.parquet"
-OUT_PATH = f"data/handled/recent{month}_kcore{k_core}_kreps{k_reps}_{dataset}_af.parquet"
+IN_PATH  = f"data/handled/{recent_month}kcore{k_core}_{dataset}_af.parquet"
+OUT_PATH = f"data/handled/{recent_month}kcore{k_core}_kreps{k_reps}_{dataset}_af.parquet"
 K_REPS   = k_reps
 MIN_TOK  = 4
 MAX_TOK  = 100
@@ -32,13 +42,20 @@ TAU_DAYS = 180     # recency decay constant (days)
 # Their reviews must NOT be used to build item text, otherwise the test
 # review leaks into the item representation.
 EXCLUDE_LAST_N = 2        # 0 = old (leaky) behaviour
-SELECT_MODE    = "mmr"    # "mmr" | "random" | "all"  (ablation)
+SELECT_MODE    = os.environ.get("SELECT_MODE", "mmr")    # "mmr" | "random" | "all"  (ablation)
 RANDOM_SEED    = 42
 
-# ==== Sentence Split / Clean ====
+# ==== Speed / checkpoint settings ====
+ENC_BATCH      = int(os.environ.get("ENC_BATCH", 1024))      # GPU encode batch (A100: 1024~2048)
+ENC_CHUNK      = int(os.environ.get("ENC_CHUNK", 200_000))   # sentences per saved embedding chunk
+ITEMS_PER_PART = int(os.environ.get("ITEMS_PER_PART", 2000)) # items per sentence/result part
+N_WORKERS      = int(os.environ.get("N_WORKERS", os.cpu_count() or 1))
+CACHE_DIR      = os.environ.get("MMR_CACHE", OUT_PATH.replace(".parquet", "_cache"))
+
+# ==== Sentence Split / Clean (unchanged) ====
 SEG = pysbd.Segmenter(language="en", clean=False)
 _word = re.compile(r"\w+")
-cnt = 0
+
 def clean(t: str) -> str:
     t = unicodedata.normalize("NFKC", t or "")
     t = re.sub(r"[^\S\r\n]+", " ", t)                   # collapse whitespace
@@ -71,17 +88,11 @@ def split_long(s: str, max_tokens: int) -> List[str]:
             res.append(c)
     return [x for x in res if x]
 
-# ==== Step1: reviews -> sentences (per item) ====
+# ==== Step1: reviews -> sentences (per item, unchanged logic) ====
 def reviews_to_sentences(df_item: pd.DataFrame) -> pd.DataFrame:
-    global cnt
-    cnt +=1
-    if cnt % 100 == 0:
-      print(cnt,"만큼 진행")
     rows = []
     cache = {}  # text -> List[str] (분할 결과 캐시)
-    # 빠른 판단용: 단문/단일문장 휴리스틱
     def _likely_single_sentence(t: str) -> bool:
-        # 짧고, 종결부호가 거의 없으면 pysbd 생략
         if len(t) < 220:
             p = t.count('.') + t.count('!') + t.count('?')
             return p <= 1
@@ -96,14 +107,13 @@ def reviews_to_sentences(df_item: pd.DataFrame) -> pd.DataFrame:
             sent_list = cache[txt]
         else:
             if _likely_single_sentence(txt):
-                sent_list = [txt]  # pysbd 호출 생략
+                sent_list = [txt]
             else:
                 sent_list = [s.strip() for s in SEG.segment(txt) if s.strip()]
             cache[txt] = sent_list
 
         sent_idx = 0
         for s in sent_list:
-            # 아주 긴 문장만 분절 (불필요 호출 줄이기)
             if toklen(s) > MAX_TOK:
                 pieces = split_long(s, MAX_TOK)
             else:
@@ -118,17 +128,11 @@ def reviews_to_sentences(df_item: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["asin","reviewerID","unixReviewTime","sent_idx","sentence"])
 
 
-# ==== Step2: embed + L2 normalize ====
-MODEL = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-def embed_norm(texts: List[str]) -> np.ndarray:
-    E = MODEL.encode(
-        texts, batch_size=256, convert_to_numpy=True,
-        normalize_embeddings=True, show_progress_bar=False
-    )
-    return E.astype(np.float32)
-
 # ==== Step3: dedup by cosine > DUP_THR (keep indices) ====
-def dedup_keep(texts: List[str], embs: np.ndarray, thr: float = DUP_THR) -> List[int]:
+# Same greedy rule as the original: walk sentences in order and keep i
+# iff its cosine to every already-kept sentence is <= thr.
+def dedup_keep_ref(embs: np.ndarray, thr: float = DUP_THR) -> List[int]:
+    """Original implementation (kept for verification)."""
     keep, K = [], None
     for i, e in enumerate(embs):
         if K is None:
@@ -139,7 +143,53 @@ def dedup_keep(texts: List[str], embs: np.ndarray, thr: float = DUP_THR) -> List
                 keep.append(i); K = np.vstack([K, e])
     return keep
 
-# ==== Step4: recency weights ====
+_TORCH = None
+def _torch():
+    global _TORCH
+    if _TORCH is None:
+        import torch
+        torch.backends.cuda.matmul.allow_tf32 = False   # keep fp32 exact on A100
+        torch.backends.cudnn.allow_tf32 = False
+        _TORCH = torch
+    return _TORCH
+
+def dedup_keep(embs: np.ndarray, thr: float = DUP_THR, block: int = 2048) -> List[int]:
+    n = len(embs)
+    if n == 0:
+        return []
+    if n <= block:
+        S = embs @ embs.T
+        blocked = np.zeros(n, dtype=bool)
+        keep = []
+        for i in range(n):
+            if not blocked[i]:
+                keep.append(i)
+                blocked |= S[i] > thr
+        return keep
+    # big item: block-wise on GPU (or CPU torch)
+    torch = _torch()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    E = torch.from_numpy(np.ascontiguousarray(embs)).to(dev)
+    blocked = torch.zeros(n, dtype=torch.bool, device=dev)
+    keep = []
+    for s in range(0, n, block):
+        e = min(s + block, n)
+        bb = blocked[s:e].cpu().numpy().copy()
+        Sb = (E[s:e] @ E[s:e].T).cpu().numpy()
+        local = []
+        for j in range(e - s):
+            if not bb[j]:
+                local.append(j)
+                bb |= Sb[j] > thr
+        keep.extend(s + j for j in local)
+        if local and e < n:
+            K = E[s + torch.tensor(local, device=dev)]
+            for c in range(e, n, 65536):
+                c2 = min(c + 65536, n)
+                blocked[c:c2] |= ((K @ E[c:c2].T) > thr).any(0)
+    return keep
+
+# ==== Step4: recency weights (unchanged) ====
 def recency_weights(ts_series: pd.Series) -> np.ndarray:
     # NOTE: unixReviewTime is in seconds but is parsed here without unit="s"
     # (as in the CIKM version), so the weights are effectively constant.
@@ -151,7 +201,7 @@ def recency_weights(ts_series: pd.Series) -> np.ndarray:
     w = (w - w.min()) / (w.max() - w.min() + 1e-9)
     return w.to_numpy(dtype=np.float32)
 
-# ==== Step5: MMR select K sentences ====
+# ==== Step5: MMR select K sentences (unchanged) ====
 def mmr_select(embs: np.ndarray, weights: np.ndarray, k: int, lam: float, diverge: float) -> List[int]:
     if len(embs) == 0: return []
     q = (embs * (weights[:, None] + 1e-6)).sum(axis=0)
@@ -175,15 +225,20 @@ def mmr_select(embs: np.ndarray, weights: np.ndarray, k: int, lam: float, diverg
     return selected
 
 
-def run(IN_PATH: str, OUT_PATH: str):
-    print(f"**파켓 파일 경로:** {IN_PATH}")
+# ==== helpers ====
+def _atomic_write(path, write_fn):
+    tmp = path + ".tmp"
+    write_fn(tmp)
+    os.replace(tmp, path)
 
-    # 필요한 컬럼만 로드 (helpful_vote 제거)
-    df = pd.read_parquet(IN_PATH)[[
+def _log(msg):
+    print(time.strftime("[%H:%M:%S]"), msg, flush=True)
+
+def load_reviews(in_path: str, out_path: str) -> pd.DataFrame:
+    df = pd.read_parquet(in_path)[[
         "asin", "reviewerID", "unixReviewTime",
         "reviewText", "verified_purchase"
     ]]
-
     df["verified_purchase"] = df["verified_purchase"].astype(bool)
 
     # ---- drop each user's validation/test reviews (leakage fix) ----
@@ -195,63 +250,173 @@ def run(IN_PATH: str, OUT_PATH: str):
         pos_from_end = df.groupby("reviewerID", sort=False).cumcount(ascending=False)
         eval_mask = (n_user >= 3) & (pos_from_end < EXCLUDE_LAST_N)
         df[eval_mask][["reviewerID", "asin"]].to_parquet(
-            OUT_PATH.replace(".parquet", "_eval_pairs.parquet"), index=False)
+            out_path.replace(".parquet", "_eval_pairs.parquet"), index=False)
         print(f"[leakage fix] excluded {int(eval_mask.sum()):,} val/test reviews "
               f"out of {len(df):,}")
         df = df[~eval_mask].copy()
+    return df
 
+
+# ---- Stage A worker ----
+def _split_part(args):
+    part_id, items, path = args
+    sent_frames, status = [], []
+    for asin, g in items:
+        if g["reviewText"].isna().all() or (g["reviewText"].str.len() == 0).all():
+            status.append((asin, 0, 0)); continue          # skipped (not in output)
+        sd = reviews_to_sentences(g)
+        status.append((asin, 1, len(sd)))
+        if len(sd):
+            sent_frames.append(sd[["asin", "unixReviewTime", "sentence"]])
+    sents = (pd.concat(sent_frames, ignore_index=True) if sent_frames
+             else pd.DataFrame({"asin": pd.Series(dtype=object),
+                                "unixReviewTime": pd.Series(dtype="int64"),
+                                "sentence": pd.Series(dtype=object)}))
+    with open(path + ".tmp", "wb") as f:
+        pickle.dump({"status": status, "sents": sents}, f, protocol=4)
+    os.replace(path + ".tmp", path)
+    return part_id, len(sents)
+
+
+def run(IN_PATH: str, OUT_PATH: str):
+    print(f"**파켓 파일 경로:** {IN_PATH}")
+    t0 = time.time()
+
+    if os.environ.get("MMR_RESET") == "1" and os.path.isdir(CACHE_DIR):
+        shutil.rmtree(CACHE_DIR)
+    os.makedirs(CACHE_DIR, exist_ok=True)
+
+    # cache signature: wipe stale cache if input/config changed
+    st = os.stat(IN_PATH)
+    sig = {"in": os.path.abspath(IN_PATH), "size": st.st_size, "mtime": int(st.st_mtime),
+           "excl": EXCLUDE_LAST_N, "min": MIN_TOK, "max": MAX_TOK,
+           "ipp": ITEMS_PER_PART, "chunk": ENC_CHUNK}
+    sig_path = os.path.join(CACHE_DIR, "signature.json")
+    if os.path.exists(sig_path):
+        with open(sig_path) as f:
+            if json.load(f) != sig:
+                _log("input/config changed -> clearing old cache")
+                shutil.rmtree(CACHE_DIR); os.makedirs(CACHE_DIR)
+    with open(sig_path, "w") as f:
+        json.dump(sig, f)
+
+    df = load_reviews(IN_PATH, OUT_PATH)
+
+    # ---------- Stage A: sentence split ----------
+    sdir = os.path.join(CACHE_DIR, "sents"); os.makedirs(sdir, exist_ok=True)
+    groups = list(df.groupby("asin"))                      # sorted by asin, as original
+    n_items = len(groups)
+    n_parts = (n_items + ITEMS_PER_PART - 1) // ITEMS_PER_PART
+    part_path = lambda p: os.path.join(sdir, f"part_{p:05d}.pkl")
+    todo = [p for p in range(n_parts) if not os.path.exists(part_path(p))]
+    _log(f"[A] items={n_items:,} parts={n_parts} (todo {len(todo)}) workers={N_WORKERS}")
+    jobs = ((p, groups[p*ITEMS_PER_PART:(p+1)*ITEMS_PER_PART], part_path(p)) for p in todo)
+    done = n_parts - len(todo)
+    if todo:
+        if N_WORKERS > 1:
+            import multiprocessing as mp
+            with mp.get_context("fork").Pool(N_WORKERS) as pool:
+                for _ in pool.imap_unordered(_split_part, jobs):
+                    done += 1
+                    if done % 10 == 0 or done == n_parts:
+                        _log(f"[A] {done}/{n_parts} parts")
+        else:
+            for j in jobs:
+                _split_part(j); done += 1
+                if done % 10 == 0 or done == n_parts:
+                    _log(f"[A] {done}/{n_parts} parts")
+    del groups, df
+
+    status, sframes = [], []
+    for p in range(n_parts):
+        with open(part_path(p), "rb") as f:
+            d = pickle.load(f)
+        status += d["status"]; sframes.append(d["sents"])
+    sents = pd.concat(sframes, ignore_index=True); del sframes
+    _log(f"[A] sentences={len(sents):,}")
+
+    # ---------- Stage B: embed unique sentences ----------
+    edir = os.path.join(CACHE_DIR, "emb"); os.makedirs(edir, exist_ok=True)
+    codes, uniq = pd.factorize(sents["sentence"], sort=False)
+    uniq = list(uniq)
+    n_u = len(uniq)
+    n_chunks = (n_u + ENC_CHUNK - 1) // ENC_CHUNK
+    chunk_path = lambda c: os.path.join(edir, f"chunk_{c:04d}.npy")
+    todo = [c for c in range(n_chunks) if not os.path.exists(chunk_path(c))]
+    _log(f"[B] unique sentences={n_u:,} chunks={n_chunks} (todo {len(todo)})")
+    if todo:
+        from sentence_transformers import SentenceTransformer
+        torch = _torch()
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        _log(f"[B] device={dev}" + (f" ({torch.cuda.get_device_name(0)})" if dev == "cuda" else ""))
+        model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device=dev)
+        for c in todo:
+            tc = time.time()
+            E = model.encode(uniq[c*ENC_CHUNK:(c+1)*ENC_CHUNK], batch_size=ENC_BATCH,
+                             convert_to_numpy=True, normalize_embeddings=True,
+                             show_progress_bar=False).astype(np.float32)
+            _atomic_write(chunk_path(c), lambda t: np.save(open(t, "wb"), E))
+            _log(f"[B] chunk {c+1}/{n_chunks} done ({time.time()-tc:.0f}s)")
+        del model
+    U = np.concatenate([np.load(chunk_path(c)) for c in range(n_chunks)]) if n_chunks \
+        else np.zeros((0, 384), np.float32)
+    del uniq
+
+    # ---------- Stage C: dedup + MMR per item ----------
+    mode_tag = SELECT_MODE if SELECT_MODE == "mmr" else f"{SELECT_MODE}_seed{RANDOM_SEED}"
+    rdir = os.path.join(CACHE_DIR, f"res_{mode_tag}_k{K_REPS}"); os.makedirs(rdir, exist_ok=True)
+    res_path = lambda p: os.path.join(rdir, f"part_{p:05d}.pkl")
+
+    ts_all = sents["unixReviewTime"]
+    sent_texts = sents["sentence"].to_numpy()
+    counts = np.array([s[2] for s in status], dtype=np.int64)
+    offsets = np.concatenate([[0], np.cumsum(counts)])
     rng = np.random.default_rng(RANDOM_SEED)
 
     out_rows = []
-
-    # asin 별 처리
-    for asin, g in df.groupby("asin"):
-
-        # 리뷰 자체가 없는 아이템 제외
-        if g["reviewText"].isna().all() or (g["reviewText"].str.len() == 0).all():
+    for p in range(n_parts):
+        lo, hi = p * ITEMS_PER_PART, min((p + 1) * ITEMS_PER_PART, n_items)
+        if os.path.exists(res_path(p)):
+            with open(res_path(p), "rb") as f:
+                d = pickle.load(f)
+            out_rows += d["rows"]; rng.bit_generator.state = d["rng"]
             continue
+        rows = []
+        for it in range(lo, hi):
+            asin, ok, n = status[it]
+            if not ok:
+                continue
+            if n == 0:
+                rows.append((asin, [])); continue
+            a, b = offsets[it], offsets[it + 1]
+            texts = sent_texts[a:b]
+            embs = U[codes[a:b]]
 
-        # 1) 전체 리뷰에 대해 문장 추출
-        sents_df = reviews_to_sentences(g)
+            keep_idx = dedup_keep(embs, DUP_THR)
+            if len(keep_idx) == 0:
+                rows.append((asin, [])); continue
+            texts_k = [texts[i] for i in keep_idx]
+            embs_k = embs[keep_idx]
+            w = recency_weights(ts_all.iloc[a:b].iloc[keep_idx])
 
-        if sents_df.empty:
-            out_rows.append((asin, []))
-            continue
+            if SELECT_MODE == "mmr":
+                idx = mmr_select(embs_k, w, K_REPS, LAMBDA, DIVERGE)
+            elif SELECT_MODE == "random":
+                idx = sorted(rng.choice(len(texts_k), size=min(K_REPS, len(texts_k)), replace=False).tolist())
+            elif SELECT_MODE == "all":
+                idx = list(range(len(texts_k)))
+            else:
+                raise ValueError(SELECT_MODE)
+            rows.append((asin, [texts_k[i] for i in idx]))
+        with open(res_path(p) + ".tmp", "wb") as f:
+            pickle.dump({"rows": rows, "rng": rng.bit_generator.state}, f, protocol=4)
+        os.replace(res_path(p) + ".tmp", res_path(p))
+        out_rows += rows
+        if (p + 1) % 10 == 0 or p + 1 == n_parts:
+            _log(f"[C] {p+1}/{n_parts} parts ({hi:,}/{n_items:,} items)")
 
-        texts = sents_df["sentence"].tolist()
-
-        # 2) 문장 임베딩
-        embs = embed_norm(texts)
-
-        # 3) 중복 제거
-        keep_idx = dedup_keep(texts, embs, DUP_THR)
-        if len(keep_idx) == 0:
-            out_rows.append((asin, []))
-            continue
-
-        texts_k = [texts[i] for i in keep_idx]
-        embs_k = embs[keep_idx]
-
-        # recency weight만 반영
-        ts_k = sents_df.iloc[keep_idx]["unixReviewTime"]
-        w = recency_weights(ts_k)
-
-        # 4) 대표문장 선택 (기본: MMR / ablation: random, all)
-        if SELECT_MODE == "mmr":
-            idx = mmr_select(embs_k, w, K_REPS, LAMBDA, DIVERGE)
-        elif SELECT_MODE == "random":
-            idx = sorted(rng.choice(len(texts_k), size=min(K_REPS, len(texts_k)), replace=False).tolist())
-        elif SELECT_MODE == "all":
-            idx = list(range(len(texts_k)))
-        else:
-            raise ValueError(SELECT_MODE)
-        reps = [texts_k[i] for i in idx]
-
-        # 저장
-        out_rows.append((asin, reps))
-
-    # parquet 저장
     pd.DataFrame(out_rows, columns=["asin", "rep_sentences"]).to_parquet(OUT_PATH, index=False)
+    _log(f"done in {(time.time()-t0)/60:.1f} min, items written={len(out_rows):,}")
 
 
 # ==== Execute ====
