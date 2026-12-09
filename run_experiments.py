@@ -39,11 +39,15 @@ RUN = os.environ.get("RUN", "")
 EXTRA = os.environ.get("EXTRA_ARGS", "").split()
 RES = os.path.join(f"results/{DATASET}", RUN, MODEL) if (RUN or MODEL != "llmesr_sasrec") else f"results/{DATASET}"
 
-# settings from experiments/beauty.bash
+# settings from experiments/beauty.bash. BATCH / EPOCHS / PATIENCE / TS_USER /
+# TS_ITEM override them (the LLM-ESR upstream reproduction in repro/ uses the
+# upstream values: batch 128, 200 epochs, per-dataset thresholds).
+E = os.environ.get
 ARGS = ["--dataset", DATASET, "--model_name", MODEL, "--hidden_size", "64",
-        "--train_batch_size", "512", "--max_len", "200", "--gpu_id", "0",
-        "--num_workers", os.environ.get("NUM_WORKERS", str(min(2, os.cpu_count() or 1))), "--num_train_epochs", "50", "--patience", "20",
-        "--ts_user", "9", "--ts_item", "4", "--freeze", "--log",
+        "--train_batch_size", E("BATCH", "512"), "--max_len", "200", "--gpu_id", "0",
+        "--num_workers", E("NUM_WORKERS", str(min(2, os.cpu_count() or 1))),
+        "--num_train_epochs", E("EPOCHS", "50"), "--patience", E("PATIENCE", "20"),
+        "--ts_user", E("TS_USER", "9"), "--ts_item", E("TS_ITEM", "4"), "--freeze", "--log",
         "--user_sim_func", "kd", "--alpha", "0.1", "--use_cross_att"]
 
 RESUME = os.environ.get("RESUME", "1") != "0"
@@ -69,10 +73,11 @@ def prepare_embeddings(tag):
         sys.exit(f"missing {src}: run 8.item_embedding.py with the matching PARTS first")
     shutil.copy(src, os.path.join(H, "itm_emb_np.pkl"))
     p64, p128 = os.path.join(H, f"pca64_itm_emb_np_{tag}.pkl"), os.path.join(H, f"pca_itm_emb_np_{tag}.pkl")
-    if not (os.path.exists(p64) and os.path.exists(p128)):
+    missing = [(n, p) for n, p in ((64, p64), (128, p128)) if not os.path.exists(p)]
+    if missing:     # only the missing ones, so a released pca64 file is never replaced
         from sklearn.decomposition import PCA          # same as data/pca.py
         X = pickle.load(open(src, "rb"))
-        for n, p in ((64, p64), (128, p128)):
+        for n, p in missing:
             pickle.dump(PCA(n_components=n).fit_transform(X), open(p + ".tmp", "wb"))
             os.replace(p + ".tmp", p)
         print(f"[pca] {tag} done", flush=True)
